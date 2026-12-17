@@ -6,17 +6,17 @@ import java.lang.reflect.Method
 
 /**
  * 通过反射连接侧边栏模糊管理器，不把厂商私有工具类变成模块依赖。
- * ColorOS 17 将静态工具调用改为实例管理器。
+ * ColorOS 17 将静态工具调用改为实例管理器，并在小版本间使用过静态桥接或默认参数桥接。
  */
 internal class ColorOsSidebarBlur(
     target: ColorOsSidebarVisualTarget.Blur?,
 ) {
-    private val legacy = if (target == null || target.platform) null else LegacyBlur(
+    private val legacy = if (target == null || target.kind != ColorOsSidebarVisualTarget.BlurKind.LEGACY) null else LegacyBlur(
         checkNotNull(target.supports), target.attach, target.update,
     )
-    private val platform = if (target == null || !target.platform) null else PlatformBlur(
-        target.attach.declaringClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance(),
-        target.attach, target.defaultAttach, target.update, checkNotNull(target.close),
+    private val platform = if (target == null || target.kind == ColorOsSidebarVisualTarget.BlurKind.LEGACY) null else PlatformBlur(
+        target.attachOwner.getDeclaredConstructor().apply { isAccessible = true }.newInstance(),
+        target.attach, target.kind, target.update, checkNotNull(target.close),
     )
 
     val available: Boolean
@@ -55,7 +55,7 @@ internal class ColorOsSidebarBlur(
     private class PlatformBlur(
         private val instance: Any,
         private val attachMethod: Method,
-        private val defaultAttach: Boolean,
+        private val kind: ColorOsSidebarVisualTarget.BlurKind,
         private val updateMethod: Method,
         private val closeMethod: Method,
     ) {
@@ -65,11 +65,15 @@ internal class ColorOsSidebarBlur(
             attached = true
             var success = false
             try {
-                // 新签名的最后一项由宿主 Kotlin 默认参数桥解析，mask 8 保留其默认背景色。
-                success = if (defaultAttach) {
-                    attachMethod.invokeUnwrapped(null, instance, view, true, true, 0, 8, null) == true
-                } else {
-                    attachMethod.invokeUnwrapped(instance, view, true, true) == true
+                // default 与 static5 均通过 bitmask 默认参数桥保持默认背景与全开状态。
+                success = when (kind) {
+                    ColorOsSidebarVisualTarget.BlurKind.PLATFORM_DEFAULT ->
+                        attachMethod.invokeUnwrapped(null, instance, view, true, true, 0, 8, null) == true
+                    ColorOsSidebarVisualTarget.BlurKind.PLATFORM_STATIC5 ->
+                        attachMethod.invokeUnwrapped(null, instance, view, true, 0, 12) == true
+                    ColorOsSidebarVisualTarget.BlurKind.PLATFORM ->
+                        attachMethod.invokeUnwrapped(instance, view, true, true) == true
+                    ColorOsSidebarVisualTarget.BlurKind.LEGACY -> false
                 }
                 return if (success) this else null
             } finally {

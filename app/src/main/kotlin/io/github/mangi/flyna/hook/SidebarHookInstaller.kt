@@ -18,6 +18,7 @@ import io.github.mangi.flyna.platform.coloros.SidebarEntryProtocol
 import io.github.mangi.flyna.platform.coloros.ColorOsSidebarVisualTarget
 import java.io.File
 import java.io.IOException
+import java.lang.reflect.Modifier
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,7 +44,18 @@ internal class SidebarHookInstaller(private val module: XposedModule, private va
             val adapter = allClass.getDeclaredMethod("getAllAppAdapter")
             require(adapter.returnType.name == ColorOsAllAppsContent.ADAPTER_CLASS)
             val mainClass = loader.loadClass(ColorOsAllAppsContent.MAIN_CLASS)
-            val changeState = mainClass.getDeclaredMethod("changeState", loader.loadClass("${ColorOsAllAppsContent.MAIN_CLASS}\$State"))
+            val stateClass = loader.loadClass("${ColorOsAllAppsContent.MAIN_CLASS}\$State")
+            val changeState = try {
+                mainClass.getDeclaredMethod("changeState", stateClass)
+            } catch (_: NoSuchMethodException) {
+                mainClass.declaredMethods.singleOrNull {
+                    !Modifier.isStatic(it.modifiers) &&
+                        it.returnType == Void.TYPE &&
+                        it.parameterCount == 1 &&
+                        it.parameterTypes[0] == stateClass &&
+                        !it.name.startsWith("set")
+                } ?: throw NoSuchMethodException("changeState")
+            }
 
             handles += module.hook(bind).setId("flyna.allapps.bind")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
@@ -59,7 +71,9 @@ internal class SidebarHookInstaller(private val module: XposedModule, private va
                         endpoint?.takeIf { it.service === service }?.binder ?: original
                     } else if (service != null && intent?.action == SidebarEntryProtocol.BIND_ACTION) {
                         if (entryEndpoint == null && ColorOsSidebarTarget.supportedUid(service) == Process.myUid()) {
-                            entryEndpoint = ColorOsSidebarEntryEndpoint(service, loader, configuration, ::log)
+                            entryEndpoint = ColorOsSidebarEntryEndpoint(
+                                service, loader, configuration, { visualTarget }, { visualTargetPending }, ::log,
+                            )
                         }
                         entryEndpoint?.takeIf { it.service === service }?.binder ?: original
                     } else original

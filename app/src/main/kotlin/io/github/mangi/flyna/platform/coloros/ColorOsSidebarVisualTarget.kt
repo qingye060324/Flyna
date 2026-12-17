@@ -14,6 +14,7 @@ import org.luckypray.dexkit.wrap.DexMethod
 
 /** 只保存已经校验的成员；宿主单例与模糊实例在创建内容时才在主线程取得。 */
 internal data class ColorOsSidebarVisualTarget(
+    val panelGap: Method,
     val resource: Field,
     val landscape: Method,
     val portrait: Method,
@@ -21,15 +22,45 @@ internal data class ColorOsSidebarVisualTarget(
     val shadow: Shadow?,
     val unit: Field,
     val blur: Blur?,
+    val host: HostBridge?,
 ) {
+    enum class BlurKind { LEGACY, PLATFORM, PLATFORM_DEFAULT, PLATFORM_STATIC5 }
+
     data class Shadow(val setup: Method, val update: Method)
+
     data class Blur(
-        val platform: Boolean,
-        val defaultAttach: Boolean,
+        val kind: BlurKind,
+        val attachOwner: Class<*>,
         val attach: Method,
         val update: Method,
         val close: Method?,
         val supports: Method?,
+    )
+
+    data class HostBridge(
+        val allAppInflate: Method,
+        val allAppCancelSearch: Method,
+        val allAppClickField: Field,
+        val searchCurrentList: Method,
+        val searchRouterLazy: Field,
+        val searchStateField: Field,
+        val searchDataLoadedField: Field,
+        val entryAliasField: Field,
+        val entryLabelField: Field,
+        val entryIconResField: Field,
+        val entryTypeField: Field,
+        val entryPkgField: Field,
+        val entryActivityField: Field,
+        val entryCategoryField: Field,
+        val entryDisplayedField: Field,
+        val entryHiddenField: Field,
+        val entryUserIdField: Field,
+        val isClonedMethod: Method,
+        val shownToolsMethod: Method,
+        val proxyDataMethod: Method,
+        val launchAppMethod: Method,
+        val launchToolShortcutMethod: Method,
+        val recentAppsMethod: Method?,
     )
 
     companion object {
@@ -68,8 +99,12 @@ internal data class ColorOsSidebarVisualTarget(
         }
 
         private fun bind(loader: ClassLoader, symbols: Map<String, String>): ColorOsSidebarVisualTarget {
-            fun field(key: String): Field = DexField(symbols.getValue(key)).getFieldInstance(loader).apply {
+            fun staticField(key: String): Field = DexField(symbols.getValue(key)).getFieldInstance(loader).apply {
                 require(Modifier.isStatic(modifiers))
+                isAccessible = true
+            }
+            fun instanceField(key: String): Field = DexField(symbols.getValue(key)).getFieldInstance(loader).apply {
+                require(!Modifier.isStatic(modifiers))
                 isAccessible = true
             }
             fun method(key: String, static: Boolean, result: Class<*>, vararg parameters: Class<*>): Method =
@@ -77,48 +112,119 @@ internal data class ColorOsSidebarVisualTarget(
                     require(Modifier.isStatic(modifiers) == static && returnType == result && parameterTypes.contentEquals(parameters))
                     isAccessible = true
                 }
+            fun anyMethod(key: String): Method = DexMethod(symbols.getValue(key)).getMethodInstance(loader).apply {
+                isAccessible = true
+            }
+
             val bool = java.lang.Boolean.TYPE
-            val float = java.lang.Float.TYPE
-            val resource = field("resource")
-            val landscape = method("landscape", false, bool)
-            val portrait = method("portrait", false, bool)
-            val hover = method("hover", false, bool, bool)
-            require(listOf(landscape, portrait, hover).all { it.declaringClass == resource.type })
+            val intType = Integer.TYPE
+            val floatType = java.lang.Float.TYPE
+
+            val panelGap = method("panelGap", true, intType)
+            val resource = staticField("resource")
+            val landscape = anyMethod("landscape").also {
+                require(it.declaringClass == resource.type && it.returnType == bool && it.parameterCount == 0)
+            }
+            val predicateStatic = Modifier.isStatic(landscape.modifiers)
+            val portrait = method("portrait", predicateStatic, bool).also { require(it.declaringClass == resource.type) }
+            val hover = method("hover", predicateStatic, bool, bool).also { require(it.declaringClass == resource.type) }
+
             val shadow = when (symbols.getValue("shadowKind")) {
                 "available" -> {
                     val setup = method("shadowSetup", true, Void.TYPE, View::class.java)
-                    val update = method("shadowUpdate", true, Void.TYPE, View::class.java, float)
+                    val update = method("shadowUpdate", true, Void.TYPE, View::class.java, floatType)
                     require(setup.declaringClass == update.declaringClass)
                     Shadow(setup, update)
                 }
                 "unavailable" -> null
                 else -> throw IllegalArgumentException("SIDEBAR_DEX_SHADOW_KIND_INVALID")
             }
-            val unit = field("unit")
+            val unit = staticField("unit")
             require(unit.type == unit.declaringClass)
-            if (symbols.getValue("blurKind") == "unavailable") {
-                return ColorOsSidebarVisualTarget(resource, landscape, portrait, hover, shadow, unit, null)
-            }
-            val platform = when (symbols.getValue("blurKind")) {
-                "platform", "platform-default" -> true
-                "legacy" -> false
+
+            val blur = when (symbols.getValue("blurKind")) {
+                "unavailable" -> null
+                "legacy" -> {
+                    val attach = anyMethod("blurAttach").also {
+                        require(Modifier.isStatic(it.modifiers) &&
+                            it.parameterTypes.contentEquals(arrayOf(View::class.java, bool, bool)) &&
+                            it.returnType.name == "com.oplus.view.ViewRootManager")
+                    }
+                    val update = method("blurUpdate", true, Void.TYPE, View::class.java, attach.returnType, floatType)
+                    val supports = method("blurSupports", true, bool)
+                    require(update.declaringClass == attach.declaringClass && supports.declaringClass == attach.declaringClass)
+                    Blur(BlurKind.LEGACY, attach.declaringClass, attach, update, null, supports)
+                }
+                "platform" -> {
+                    val attach = method("blurAttach", false, bool, View::class.java, bool, bool)
+                    val update = method("blurUpdate", false, Void.TYPE, floatType)
+                    val close = method("blurClose", false, Void.TYPE)
+                    val owner = attach.declaringClass
+                    require(update.declaringClass == owner && close.declaringClass == owner)
+                    owner.getDeclaredConstructor()
+                    Blur(BlurKind.PLATFORM, owner, attach, update, close, null)
+                }
+                "platform-default" -> {
+                    val owner = loader.loadClass(DexMethod(symbols.getValue("blurAttach")).className)
+                    val attach = method("blurAttach", true, bool, owner, View::class.java, bool, bool, intType, intType, Any::class.java)
+                        .also { require(it.isSynthetic && it.declaringClass == owner) }
+                    val update = method("blurUpdate", false, Void.TYPE, floatType).also { require(it.declaringClass == owner) }
+                    val close = method("blurClose", false, Void.TYPE).also { require(it.declaringClass == owner) }
+                    owner.getDeclaredConstructor()
+                    Blur(BlurKind.PLATFORM_DEFAULT, owner, attach, update, close, null)
+                }
+                "platform-static5" -> {
+                    val owner = loader.loadClass(DexMethod(symbols.getValue("blurAttach")).className)
+                    val attach = method("blurAttach", true, bool, owner, View::class.java, bool, intType, intType)
+                        .also { require(it.declaringClass == owner) }
+                    val update = method("blurUpdate", false, Void.TYPE, floatType).also { require(it.declaringClass == owner) }
+                    val close = method("blurClose", false, Void.TYPE).also { require(it.declaringClass == owner) }
+                    owner.getDeclaredConstructor()
+                    Blur(BlurKind.PLATFORM_STATIC5, owner, attach, update, close, null)
+                }
                 else -> throw IllegalArgumentException("SIDEBAR_DEX_BLUR_KIND_INVALID")
             }
-            val defaultAttach = symbols.getValue("blurKind") == "platform-default"
-            val attach = if (defaultAttach) {
-                val owner = loader.loadClass(DexMethod(symbols.getValue("blurAttach")).className)
-                method("blurAttach", true, bool, owner, View::class.java, bool, bool, Integer.TYPE, Integer.TYPE, Any::class.java)
-                    .also { require(it.isSynthetic) }
-            } else {
-                method("blurAttach", !platform, if (platform) bool else loader.loadClass("com.oplus.view.ViewRootManager"), View::class.java, bool, bool)
+
+            val host = when (symbols.getValue("hostKind")) {
+                "named" -> null
+                "obfuscated" -> {
+                    val beanClass = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.models.beans.EntryBean")
+                    val allClass = loader.loadClass(ColorOsAllAppsContent.ALL_CLASS)
+                    val recentAppsMethod = when (symbols.getValue("recentKind")) {
+                        "available" -> method("recentAppsMethod", true, ArrayList::class.java)
+                        "unavailable" -> null
+                        else -> throw IllegalArgumentException("SIDEBAR_DEX_RECENT_KIND_INVALID")
+                    }
+                    HostBridge(
+                        allAppInflate = method("allAppInflate", false, Void.TYPE, View::class.java),
+                        allAppCancelSearch = method("allAppCancelSearch", true, Void.TYPE, allClass),
+                        allAppClickField = instanceField("allAppClickField"),
+                        searchCurrentList = method("searchCurrentList", false, List::class.java),
+                        searchRouterLazy = instanceField("searchRouterLazy"),
+                        searchStateField = instanceField("searchStateField").also { require(it.type == bool) },
+                        searchDataLoadedField = instanceField("searchDataLoadedField").also { require(it.type == bool) },
+                        entryAliasField = instanceField("entryAliasField"),
+                        entryLabelField = instanceField("entryLabelField"),
+                        entryIconResField = instanceField("entryIconResField").also { require(it.type == intType) },
+                        entryTypeField = instanceField("entryTypeField").also { require(it.type == intType) },
+                        entryPkgField = instanceField("entryPkgField"),
+                        entryActivityField = instanceField("entryActivityField"),
+                        entryCategoryField = instanceField("entryCategoryField").also { require(it.type == intType) },
+                        entryDisplayedField = instanceField("entryDisplayedField").also { require(it.type == bool) },
+                        entryHiddenField = instanceField("entryHiddenField").also { require(it.type == bool) },
+                        entryUserIdField = instanceField("entryUserIdField").also { require(it.type == intType) },
+                        isClonedMethod = method("isClonedMethod", true, bool, intType),
+                        shownToolsMethod = method("shownToolsMethod", true, List::class.java),
+                        proxyDataMethod = method("proxyDataMethod", false, java.util.concurrent.CopyOnWriteArrayList::class.java),
+                        launchAppMethod = method("launchAppMethod", true, Void.TYPE, beanClass),
+                        launchToolShortcutMethod = method("launchToolShortcutMethod", false, Any::class.java),
+                        recentAppsMethod = recentAppsMethod,
+                    )
+                }
+                else -> throw IllegalArgumentException("SIDEBAR_DEX_HOST_KIND_INVALID")
             }
-            val blurUpdate = if (platform) method("blurUpdate", false, Void.TYPE, float)
-                else method("blurUpdate", true, Void.TYPE, View::class.java, attach.returnType, float)
-            val close = if (platform) method("blurClose", false, Void.TYPE) else null
-            val supports = if (platform) null else method("blurSupports", true, bool)
-            require(listOfNotNull(blurUpdate, close, supports).all { it.declaringClass == attach.declaringClass })
-            if (platform) attach.declaringClass.getDeclaredConstructor()
-            return ColorOsSidebarVisualTarget(resource, landscape, portrait, hover, shadow, unit, Blur(platform, defaultAttach, attach, blurUpdate, close, supports))
+
+            return ColorOsSidebarVisualTarget(panelGap, resource, landscape, portrait, hover, shadow, unit, blur, host)
         }
 
         private fun ensureActive() {

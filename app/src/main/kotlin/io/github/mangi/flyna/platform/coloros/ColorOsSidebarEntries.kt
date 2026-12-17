@@ -14,52 +14,146 @@ import androidx.core.graphics.drawable.toDrawable
 import io.github.mangi.flyna.apps.SelectableEntry
 import io.github.mangi.flyna.config.PinnedTarget
 import io.github.mangi.flyna.config.PinnedTargetCodec
+import java.lang.reflect.Constructor
+import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.util.concurrent.Executors
 
 /** 侧边栏目录及执行适配；不保存原生条目，不自行初始化厂商数据所有者。 */
-internal class ColorOsSidebarEntries(private val context: Context, loader: ClassLoader) {
+internal class ColorOsSidebarEntries(
+    private val context: Context,
+    loader: ClassLoader,
+    visualTarget: ColorOsSidebarVisualTarget?,
+) {
+    private val host = visualTarget?.host
     private val helperClass = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.EntryBeanHelper")
-    private val active = helperClass.getMethod("getActiveInstance")
-    private val tools = helperClass.getMethod("getAllAppListForTool")
-    private val apps = helperClass.getMethod("getShownShortcuts")
-    private val shownApps = helperClass.getMethod("getShownApps")
-    private val beanClass = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.models.beans.EntryBean")
-    private val type = beanClass.getMethod("getType")
-    private val category = beanClass.getMethod("getCategory")
-    private val alias = beanClass.getMethod("getAlias")
-    private val label = beanClass.getMethod("getLabel")
-    private val pkg = beanClass.getMethod("getPkg")
-    private val activity = beanClass.getMethod("getActivity")
-    private val cloned = beanClass.getMethod("isCloned")
-    private val cloneUserId = beanClass.getMethod("getMutiUserId")
-    private val hidden = beanClass.getMethod("isHidden")
-    private val iconRes = beanClass.getMethod("getIconRes")
+    private val namedActive: Method? = if (host == null) helperClass.getMethod("getActiveInstance") else null
+    private val staticActiveField: Field? = if (host != null) {
+        helperClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == helperClass }.apply { isAccessible = true }
+    } else null
+    private val namedTools: Method? = if (host == null) helperClass.getMethod("getAllAppListForTool") else null
+    private val namedApps: Method? = if (host == null) helperClass.getMethod("getShownShortcuts") else null
+    private val namedShownApps: Method? = if (host == null) helperClass.getMethod("getShownApps") else null
+    private val shortcutProxyField: Field? = if (host != null) {
+        loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.proxies.ShortcutProxy").let { proxyClass ->
+            proxyClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == proxyClass }.apply { isAccessible = true }
+        }
+    } else null
+    private val launcherAppProxyField: Field? = if (host != null) {
+        loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.proxies.LauncherAppProxy").let { proxyClass ->
+            proxyClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == proxyClass }.apply { isAccessible = true }
+        }
+    } else null
+
+    private val beanClass = loader.loadClass(ColorOsAllAppsContent.BEAN_CLASS)
+    private val namedType: Method? = if (host == null) beanClass.getMethod("getType") else null
+    private val namedCategory: Method? = if (host == null) beanClass.getMethod("getCategory") else null
+    private val namedAlias: Method? = if (host == null) beanClass.getMethod("getAlias") else null
+    private val namedLabel: Method? = if (host == null) beanClass.getMethod("getLabel") else null
+    private val namedPkg: Method? = if (host == null) beanClass.getMethod("getPkg") else null
+    private val namedActivity: Method? = if (host == null) beanClass.getMethod("getActivity") else null
+    private val namedCloned: Method? = if (host == null) beanClass.getMethod("isCloned") else null
+    private val namedCloneUserId: Method? = if (host == null) beanClass.getMethod("getMutiUserId") else null
+    private val namedHidden: Method? = if (host == null) beanClass.getMethod("isHidden") else null
+    private val namedIconRes: Method? = if (host == null) beanClass.getMethod("getIconRes") else null
+
     private val routeClass = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.utils.PageRoutUtils")
-    private val launchTool = routeClass.getMethod("startSysTool", beanClass)
-    private val launchShortcut = routeClass.getMethod("startShortcut", beanClass)
-    private val launchApp = routeClass.getMethod("startNormalApp", beanClass)
+    private val namedLaunchTool: Method? = if (host == null) routeClass.getMethod("startSysTool", beanClass) else null
+    private val namedLaunchShortcut: Method? = if (host == null) routeClass.getMethod("startShortcut", beanClass) else null
+    private val namedLaunchApp: Method? = if (host == null) routeClass.getMethod("startNormalApp", beanClass) else null
+    private val runnerCtor: Constructor<*>? = host?.let {
+        it.launchToolShortcutMethod.declaringClass.getConstructor(Integer.TYPE)
+    }
+    private val runnerBeanField: Field? = host?.let {
+        it.launchToolShortcutMethod.declaringClass.declaredFields
+            .single { f -> !Modifier.isStatic(f.modifiers) && f.type == beanClass }
+            .apply { isAccessible = true }
+    }
+
     private val shortcutClass = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.ShortcutEntryHelper")
-    private val shortcuts = shortcutClass.getMethod("getActiveInstance")
-    private val shortcut = shortcutClass.getMethod("getShortcut", String::class.java)
-    private val shortcutIcon = shortcut.returnType.getMethod("getIcon")
+    private val namedShortcuts: Method? = if (host == null) shortcutClass.getMethod("getActiveInstance") else null
+    private val staticShortcutsField: Field? = if (host != null) {
+        shortcutClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == shortcutClass }.apply { isAccessible = true }
+    } else null
+    private val shortcutMethod: Method = if (host == null) {
+        shortcutClass.getMethod("getShortcut", String::class.java)
+    } else {
+        shortcutClass.declaredMethods.single {
+            !Modifier.isStatic(it.modifiers) && it.parameterCount == 1 &&
+                it.parameterTypes[0] == String::class.java && it.returnType != Void.TYPE
+        }.apply { isAccessible = true }
+    }
+    private val namedShortcutIcon: Method? = if (host == null) shortcutMethod.returnType.getMethod("getIcon") else null
+    private val shortcutIconField: Field? = if (host != null) {
+        shortcutMethod.returnType.declaredFields
+            .single { !Modifier.isStatic(it.modifiers) && it.type == ByteArray::class.java }
+            .apply { isAccessible = true }
+    } else null
+
     private val handlerClass = loader.loadClass(ColorOsAllAppsContent.HANDLER_CLASS)
-    private val handler = handlerClass.getField("INSTANCE").get(null)
-    private val getMain = handlerClass.getMethod("getMPanelMainView")
-    private val getState = getMain.returnType.getMethod("getMState")
+    private val mainClass = loader.loadClass(ColorOsAllAppsContent.MAIN_CLASS)
+    private val namedHandler: Any? = if (host == null) handlerClass.getField("INSTANCE").get(null) else null
+    private val namedGetMain: Method? = if (host == null) handlerClass.getMethod("getMPanelMainView") else null
+    private val staticMainField: Field? = if (host != null) {
+        handlerClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == mainClass }.apply { isAccessible = true }
+    } else null
+    private val getState = mainClass.getMethod("getMState")
 
-    fun ready(): Boolean = active.call(null) != null && getMain.call(handler) != null
+    private fun activeInstance(): Any? =
+        if (host == null) namedActive!!.call(null) else staticActiveField!!.get(null)
 
-    fun sidebarHidden(): Boolean = getMain.call(handler)?.let { (getState.call(it) as? Enum<*>)?.name } == "FLOAT_BAR_SHOWING"
+    private fun mainView(): Any? =
+        if (host == null) namedGetMain!!.call(namedHandler) else staticMainField!!.get(null)
+
+    fun ready(): Boolean = activeInstance() != null && mainView() != null
+
+    fun sidebarHidden(): Boolean = mainView()?.let { (getState.call(it) as? Enum<*>)?.name } == "FLOAT_BAR_SHOWING"
+
+    private fun beanPkg(bean: Any): String? =
+        (if (host == null) namedPkg!!.call(bean) else host.entryPkgField.get(bean)) as? String
+
+    private fun beanActivity(bean: Any): String? =
+        (if (host == null) namedActivity!!.call(bean) else host.entryActivityField.get(bean)) as? String
+
+    private fun beanLabel(bean: Any): String? =
+        (if (host == null) namedLabel!!.call(bean) else host.entryLabelField.get(bean)) as? String
+
+    private fun beanAlias(bean: Any): String? =
+        (if (host == null) namedAlias!!.call(bean) else host.entryAliasField.get(bean)) as? String
+
+    private fun beanType(bean: Any): Int? =
+        if (host == null) namedType!!.call(bean) as? Int else host.entryTypeField.getInt(bean)
+
+    private fun beanCategory(bean: Any): Int? =
+        if (host == null) namedCategory!!.call(bean) as? Int else host.entryCategoryField.getInt(bean)
+
+    private fun beanUserId(bean: Any): Int? =
+        if (host == null) namedCloneUserId!!.call(bean) as? Int else host.entryUserIdField.getInt(bean)
+
+    private fun beanHidden(bean: Any): Boolean =
+        if (host == null) namedHidden!!.call(bean) == true else host.entryHiddenField.getBoolean(bean)
+
+    private fun beanIconRes(bean: Any): Int =
+        if (host == null) namedIconRes!!.call(bean) as Int else host.entryIconResField.getInt(bean)
+
+    private fun beanCloned(bean: Any): Boolean =
+        if (host == null) {
+            namedCloned!!.call(bean) == true
+        } else {
+            val uid = host.entryUserIdField.getInt(bean)
+            host.isClonedMethod.call(null, uid) == true
+        }
 
     /** 与原生全部面板一致，在工作线程获取目录；图标压到固定上限后才跨进程传输。 */
     fun load(userId: Int): List<SelectableEntry> = entries(includeClones = true).mapNotNull { bean ->
         val target = target(bean, userId) ?: return@mapNotNull null
-        val packageName = pkg.call(bean) as? String ?: ""
+        val packageName = beanPkg(bean) ?: ""
         val cloneInfo = if (target.kind == PinnedTarget.Kind.CloneApp) {
             clonedActivityInfo(bean, packageName) ?: return@mapNotNull null
         } else null
-        val title = (label.call(bean) as? String)?.takeIf { it.isNotBlank() }
+        val title = beanLabel(bean)?.takeIf { it.isNotBlank() }
             ?: cloneInfo?.label?.toString()?.takeIf { it.isNotBlank() }
             ?: return@mapNotNull null
         SelectableEntry(
@@ -78,33 +172,62 @@ internal class ColorOsSidebarEntries(private val context: Context, loader: Class
 
     fun launch(target: PinnedTarget.Sidebar, current: Any): Boolean {
         if (!beanClass.isInstance(current) || target(current, target.userId) != target) return false
-        when (target.kind) {
-            PinnedTarget.Kind.Tool -> launchTool
-            PinnedTarget.Kind.Shortcut -> launchShortcut
-            PinnedTarget.Kind.AppEntry, PinnedTarget.Kind.CloneApp -> launchApp
-        }.call(null, current)
+        if (host == null) {
+            when (target.kind) {
+                PinnedTarget.Kind.Tool -> namedLaunchTool!!
+                PinnedTarget.Kind.Shortcut -> namedLaunchShortcut!!
+                PinnedTarget.Kind.AppEntry, PinnedTarget.Kind.CloneApp -> namedLaunchApp!!
+            }.call(null, current)
+        } else {
+            when (target.kind) {
+                PinnedTarget.Kind.AppEntry, PinnedTarget.Kind.CloneApp -> host.launchAppMethod.call(null, current)
+                PinnedTarget.Kind.Shortcut, PinnedTarget.Kind.Tool -> {
+                    val tag = if (target.kind == PinnedTarget.Kind.Shortcut) 0 else 1
+                    val runner = runnerCtor!!.newInstance(tag)
+                    runnerBeanField!!.set(runner, current)
+                    launchExecutor.execute { host.launchToolShortcutMethod.call(runner) }
+                }
+            }
+        }
         return true
     }
 
     private fun entries(includeClones: Boolean): List<Any> {
-        val owner = active.call(null) ?: throw IllegalStateException("SIDEBAR_ENTRIES_NOT_READY")
-        val result = (tools.call(owner) as? List<*>).orEmpty() + (apps.call(owner) as? List<*>).orEmpty() +
-            if (includeClones) (shownApps.call(owner) as? List<*>).orEmpty().filter { bean ->
-                bean != null && beanClass.isInstance(bean) && cloned.call(bean) == true
+        val owner = activeInstance() ?: throw IllegalStateException("SIDEBAR_ENTRIES_NOT_READY")
+        val raw = if (host == null) {
+            (namedTools!!.call(owner) as? List<*>).orEmpty() +
+                (namedApps!!.call(owner) as? List<*>).orEmpty() +
+                if (includeClones) {
+                    (namedShownApps!!.call(owner) as? List<*>).orEmpty().filter { bean ->
+                        bean != null && beanClass.isInstance(bean) && beanCloned(bean)
+                    }
+                } else emptyList()
+        } else {
+            val toolsList = (host.shownToolsMethod.call(null) as? List<*>).orEmpty()
+            val shortcutsList = (shortcutProxyField!!.get(null)?.let { host.proxyDataMethod.call(it) } as? List<*>).orEmpty()
+                .filter { bean -> bean != null && beanClass.isInstance(bean) && host.entryDisplayedField.getBoolean(bean) }
+            val clonesList = if (includeClones) {
+                (launcherAppProxyField!!.get(null)?.let { host.proxyDataMethod.call(it) } as? List<*>).orEmpty()
+                    .filter { bean ->
+                        bean != null && beanClass.isInstance(bean) &&
+                            host.entryDisplayedField.getBoolean(bean) && beanCloned(bean)
+                    }
             } else emptyList()
-        return result.filterNotNull().filter(beanClass::isInstance)
+            toolsList + shortcutsList + clonesList
+        }
+        return raw.filterNotNull().filter(beanClass::isInstance)
     }
 
     private fun target(bean: Any, userId: Int): PinnedTarget.Sidebar? {
-        if (hidden.call(bean) == true) return null
+        if (beanHidden(bean)) return null
         val kind = SidebarEntryKind.fromNative(
-            type = type.call(bean) as? Int ?: return null,
-            category = category.call(bean) as? Int ?: return null,
-            isCloned = cloned.call(bean) == true,
-            entryUserId = cloneUserId.call(bean) as? Int ?: return null,
+            type = beanType(bean) ?: return null,
+            category = beanCategory(bean) ?: return null,
+            isCloned = beanCloned(bean),
+            entryUserId = beanUserId(bean) ?: return null,
             ownerUserId = userId,
         ) ?: return null
-        val value = alias.call(bean) as? String ?: return null
+        val value = beanAlias(bean) ?: return null
         val result = PinnedTarget.Sidebar(kind, value, userId)
         return result.takeIf { PinnedTargetCodec.decode(PinnedTargetCodec.encode(it)) == it }
     }
@@ -112,7 +235,7 @@ internal class ColorOsSidebarEntries(private val context: Context, loader: Class
     private fun icon(bean: Any, target: PinnedTarget.Sidebar, packageName: String, cloneInfo: LauncherActivityInfo?): Bitmap {
         val drawable: Drawable? = when (target.kind) {
             PinnedTarget.Kind.Tool -> {
-                val id = iconRes.call(bean) as Int
+                val id = beanIconRes(bean)
                 if (id == 0) null else context.getDrawable(id)
             }
             // 角标单独生成，避免圆形图标裁剪时切掉右下角。
@@ -120,9 +243,11 @@ internal class ColorOsSidebarEntries(private val context: Context, loader: Class
                 cloneInfo?.getIcon(context.resources.displayMetrics.densityDpi)
             } catch (_: RuntimeException) { null }
             else -> {
-                val owner = shortcuts.call(null)
-                val source = owner?.let { shortcut.call(it, target.alias) }
-                val bytes = source?.let { shortcutIcon.call(it) } as? ByteArray
+                val owner = if (host == null) namedShortcuts!!.call(null) else staticShortcutsField!!.get(null)
+                val source = owner?.let { shortcutMethod.call(it, target.alias) }
+                val bytes = source?.let {
+                    if (host == null) namedShortcutIcon!!.call(it) else shortcutIconField!!.get(it)
+                } as? ByteArray
                 val bitmap = bytes?.takeIf { it.size <= 1_048_576 }?.let {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(it, 0, it.size, bounds)
@@ -168,8 +293,8 @@ internal class ColorOsSidebarEntries(private val context: Context, loader: Class
         }
 
     private fun clonedActivityInfo(bean: Any, packageName: String): LauncherActivityInfo? {
-        val userId = cloneUserId.call(bean) as? Int ?: return null
-        val activityName = activity.call(bean) as? String ?: return null
+        val userId = beanUserId(bean) ?: return null
+        val activityName = beanActivity(bean) ?: return null
         if (userId !in 1..21_474) return null
         return try {
             context.getSystemService(LauncherApps::class.java)
@@ -186,5 +311,11 @@ internal class ColorOsSidebarEntries(private val context: Context, loader: Class
         val cause = exception.cause
         if (cause is Error) throw cause
         throw exception
+    }
+
+    companion object {
+        private val launchExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "Flyna-EntryLaunch").apply { isDaemon = true }
+        }
     }
 }

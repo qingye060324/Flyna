@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.Parcel
 import android.os.Parcelable
 import android.util.TypedValue
+import android.view.LayoutInflater
 import android.view.Menu
 import android.view.View
 import android.view.ViewGroup
@@ -15,8 +16,10 @@ import android.widget.TextView
 import androidx.core.view.isNotEmpty
 import io.github.mangi.flyna.window.AllAppsPanelGeometry
 import java.lang.ref.WeakReference
+import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.util.Locale
 import java.util.WeakHashMap
@@ -24,14 +27,18 @@ import java.util.concurrent.Executors
 
 /** 仅适配已核对的侧栏版本：独立创建内容视图，不修改原生面板状态。 */
 internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebarVisualTarget) {
+    private val host = target.host
     private val allClass = loader.loadClass(ALL_CLASS)
     private val searchClass = loader.loadClass(SEARCH_CLASS)
     private val mainClass = loader.loadClass(MAIN_CLASS)
     private val userClass = loader.loadClass(USER_CLASS)
     private val cardClass = loader.loadClass("com.coui.appcompat.cardview.COUICardView")
     private val handlerClass = loader.loadClass(HANDLER_CLASS)
-    private val handler = handlerClass.getField("INSTANCE").get(null)
-    private val getMain = handlerClass.getMethod("getMPanelMainView")
+    private val namedHandler: Any? = if (host == null) handlerClass.getField("INSTANCE").get(null) else null
+    private val namedGetMain: Method? = if (host == null) handlerClass.getMethod("getMPanelMainView") else null
+    private val staticMainField: Field? = if (host != null) {
+        handlerClass.declaredFields.single { Modifier.isStatic(it.modifiers) && it.type == mainClass }.apply { isAccessible = true }
+    } else null
     private val getState = mainClass.getMethod("getMState")
     private val getUser = mainClass.getMethod("getMPanel")
     private val getLeft = mainClass.getMethod("getMIsLeft")
@@ -39,37 +46,63 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
     private val getWeight = cardClass.getMethod("getWeight")
     private val getColor = userClass.getMethod("getUserPanelBgColor")
     private val getSearch = allClass.getMethod("getSearchHelper")
-    private val getRouter = searchClass.getMethod("getAppDataHandler")
-    private val load = searchClass.getMethod("loadData")
-    private val stop = searchClass.getMethod("stopLoadData")
-    private val getSearchState = searchClass.getMethod("getSearchState")
-    private val getData = searchClass.getMethod("getCurrentDataList")
+    private val namedGetRouter: Method? = if (host == null) searchClass.getMethod("getAppDataHandler") else null
+    private val namedLoad: Method? = if (host == null) searchClass.getMethod("loadData") else null
+    private val namedStop: Method? = if (host == null) searchClass.getMethod("stopLoadData") else null
+    private val namedGetSearchState: Method? = if (host == null) searchClass.getMethod("getSearchState") else null
+    private val namedGetData: Method? = if (host == null) searchClass.getMethod("getCurrentDataList") else null
+    private val namedCancelSearch: Method? = if (host == null) {
+        allClass.getMethod("cancelSearchEditing", Boolean::class.javaPrimitiveType)
+    } else null
+    private val routerLazyValueMethod: Method? = host?.searchRouterLazy?.type?.getMethod("getValue")
+    private val routerClass = loader.loadClass(ROUTER_CLASS)
+    private val routerSubscribeMethod: Method? = if (host != null) {
+        routerClass.declaredMethods.single { !Modifier.isStatic(it.modifiers) && it.parameterCount == 1 }.apply { isAccessible = true }
+    } else null
+    private val routerDisposableField: Field? = if (host != null) {
+        routerClass.declaredFields.single { !Modifier.isStatic(it.modifiers) }.apply { isAccessible = true }
+    } else null
+    private val searchObserverField: Field? = routerSubscribeMethod?.let { subscribe ->
+        searchClass.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == subscribe.parameterTypes[0] }
+            .apply { isAccessible = true }
+    }
     private val dataClass = loader.loadClass(DATA_CLASS)
-    private val getKey = dataClass.getMethod("getKey")
-    private val getEntry = dataClass.getMethod("getEntryBean")
-    private val getType = getEntry.returnType.getMethod("getType")
+    private val titleClass = dataClass.superclass!!
+    private val namedGetKey: Method? = if (host == null) dataClass.getMethod("getKey") else null
+    private val titleKeyField: Field? = if (host != null) {
+        titleClass.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == String::class.java }
+            .apply { isAccessible = true }
+    } else null
+    private val beanClass = loader.loadClass(BEAN_CLASS)
+    private val namedGetEntry: Method? = if (host == null) dataClass.getMethod("getEntryBean") else null
+    private val appEntryField: Field? = if (host != null) {
+        dataClass.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == beanClass }.apply { isAccessible = true }
+    } else null
+    private val namedGetType: Method? = if (host == null) beanClass.getMethod("getType") else null
     private val adapterClass = loader.loadClass(ADAPTER_CLASS)
-    private val getClick = adapterClass.getMethod("getOnItemClick")
-    private val setClick = adapterClass.getMethod("setOnItemClick", getClick.returnType)
-    private val invokeClick = getClick.returnType.getMethod("invoke", Any::class.java, Any::class.java)
+    private val namedGetClick: Method? = if (host == null) adapterClass.getMethod("getOnItemClick") else null
+    private val namedSetClick: Method? = if (host == null) {
+        adapterClass.getMethod("setOnItemClick", namedGetClick!!.returnType)
+    } else null
+    private val callbackInterface: Class<*> = namedGetClick?.returnType ?: host!!.allAppClickField.type
+    private val invokeClick = callbackInterface.getMethod("invoke", Any::class.java, Any::class.java)
     private val nativeUnit = checkNotNull(target.unit.get(null))
-    private val cancelSearch = allClass.getMethod("cancelSearchEditing", Boolean::class.javaPrimitiveType)
     private val enterSearch = optionalAnimator("getEnterSearchAnimatorSet")
     private val exitSearch = optionalAnimator("getExitSearchAnimatorSet")
     private val resource = checkNotNull(target.resource.get(null))
     private val isLandscape = target.landscape
     private val isPortrait = target.portrait
     private val isTabletop = target.hover
-    private val gap = loader.loadClass("com.oplus.smartsidebar.panelview.edgepanel.utils.MainPanelSizeHelper").getMethod("getPanelGap")
+    private val gap = target.panelGap
     private val sidebarBlur = ColorOsSidebarBlur(target.blur)
     private val shadow = target.shadow
 
     // Service 使用平台默认主题；原厂内容依赖 App 的配置/主题包装，不能直接传 Service。
     private val context = themedContext(loader)
 
-    val view = construct(allClass) as ViewGroup
+    val view = createHostAllAppView(loader)
     private val search = getSearch.call(view)!!
-    val router = getRouter.call(search)!!
+    val router = resolveRouter()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recentExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "Flyna-PanelRecent").apply { isDaemon = true }
@@ -86,26 +119,101 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
     private var blurView: View? = null
     private var blurPrepared = false
     private var card: FrameLayout? = null
+    private val hostLoadPoll = object : Runnable {
+        override fun run() {
+            if (closed || !loading || appDataLoaded) return
+            val list = currentDataList()
+            if (!list.isNullOrEmpty()) {
+                appDataLoaded = true
+                tryInjectRecentSection()
+            } else {
+                mainHandler.postDelayed(this, 32L)
+            }
+        }
+    }
 
     init {
         require(ViewGroup::class.java.isAssignableFrom(allClass))
         require(FrameLayout::class.java.isAssignableFrom(cardClass))
-        require(getRouter.returnType.name == ROUTER_CLASS)
-        allClass.getMethod("showAllPanel", Boolean::class.javaPrimitiveType).call(view, leftSide())
+        require(routerClass.isInstance(router))
+        if (host == null) {
+            allClass.getMethod("showAllPanel", Boolean::class.javaPrimitiveType).call(view, leftSide())
+        } else {
+            inflateHostAllAppView(host)
+        }
     }
 
-    fun ready(): Boolean = view.isNotEmpty() && getMain.call(handler) != null
+    private fun createHostAllAppView(loader: ClassLoader): ViewGroup {
+        if (host == null) return construct(allClass) as ViewGroup
+        val created = SuperConstructorFactory.createViewGroup(loader, ALL_CLASS, context)
+        val searchField = allClass.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == searchClass }
+            .apply { isAccessible = true }
+        val helper = searchClass.getConstructor(Boolean::class.javaPrimitiveType).newInstance(false)
+        searchField.set(created, helper)
+        return created
+    }
 
-    fun sidebarHidden(): Boolean = (getMain.call(handler)?.let { getState.call(it) } as? Enum<*>)?.name == "FLOAT_BAR_SHOWING"
+    private fun inflateHostAllAppView(hostBridge: ColorOsSidebarVisualTarget.HostBridge) {
+        val inflated = LayoutInflater.from(context).inflate(resourceId("layout_all_app", "layout"), view, false)
+        val owner = hostBridge.allAppInflate.declaringClass
+        val callback = owner.getDeclaredConstructor(Integer.TYPE).apply { isAccessible = true }.newInstance(0)
+        val targetField = owner.declaredFields.single { !Modifier.isStatic(it.modifiers) && it.type == Any::class.java }
+            .apply { isAccessible = true }
+        targetField.set(callback, view)
+        hostBridge.allAppInflate.call(callback, inflated)
+    }
 
-    fun leftSide(): Boolean = getMain.call(handler)?.let { getLeft.call(it) as Boolean } ?: false
+    private fun currentMain(): Any? = if (host == null) namedGetMain!!.call(namedHandler) else staticMainField!!.get(null)
+
+    private fun resolveRouter(): Any = if (host == null) {
+        namedGetRouter!!.call(search)!!
+    } else {
+        val lazyObj = host.searchRouterLazy.get(search)!!
+        routerLazyValueMethod!!.call(lazyObj)!!
+    }
+
+    private fun currentDataList(): List<*>? =
+        (if (host == null) namedGetData!!.call(search) else host.searchCurrentList.call(search)) as? List<*>
+
+    private fun isSearchActive(): Boolean =
+        if (host == null) namedGetSearchState!!.call(search) == true else host.searchStateField.getBoolean(search)
+
+    private fun invokeLoadData() {
+        if (host == null) {
+            namedLoad!!.call(search)
+        } else {
+            val observer = searchObserverField!!.get(search)!!
+            routerSubscribeMethod!!.call(router, observer)
+        }
+    }
+
+    private fun invokeStopLoadData() {
+        if (host == null) {
+            namedStop!!.call(search)
+        } else {
+            mainHandler.removeCallbacks(hostLoadPoll)
+            val disposable = routerDisposableField!!.get(router)
+            if (disposable != null) {
+                disposable.javaClass.getMethod("dispose").invoke(disposable)
+                routerDisposableField.set(router, null)
+            }
+            host.searchDataLoadedField.setBoolean(search, false)
+        }
+    }
+
+    fun ready(): Boolean = view.isNotEmpty() && currentMain() != null
+
+    fun sidebarHidden(): Boolean = (currentMain()?.let { getState.call(it) } as? Enum<*>)?.name == "FLOAT_BAR_SHOWING"
+
+    fun leftSide(): Boolean = currentMain()?.let { getLeft.call(it) as Boolean } ?: false
 
     fun startLoading() {
         if (closed || loading) return
         loading = true
         installRecentHook()
         loadRecentAppsAsync()
-        load.call(search)
+        invokeLoadData()
+        if (host != null) mainHandler.postDelayed(hostLoadPoll, 32L)
     }
 
     fun refresh() {
@@ -114,8 +222,9 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
         recentInjected = false
         recentEntries = null
         loadRecentAppsAsync()
-        stop.call(search)
-        load.call(search)
+        invokeStopLoadData()
+        invokeLoadData()
+        if (host != null) mainHandler.postDelayed(hostLoadPoll, 32L)
     }
 
     @Suppress("DiscouragedApi")
@@ -142,25 +251,35 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
         null
     }
 
+    private fun readEntryBean(data: Any): Any? =
+        if (host == null) namedGetEntry!!.call(data) else appEntryField!!.get(data)
+
+    private fun readKey(data: Any): Any? =
+        if (host == null) namedGetKey!!.call(data) else titleKeyField!!.get(data)
+
+    private fun readEntryType(entry: Any): Int =
+        if (host == null) namedGetType!!.call(entry) as Int else host.entryTypeField.getInt(entry)
+
     fun bindAdapter(adapter: Any, onClick: (Boolean, () -> Unit) -> Unit) {
         boundAdapter = WeakReference(adapter)
-        val original = getClick.call(adapter) ?: return
-        val callback = Proxy.newProxyInstance(getClick.returnType.classLoader, arrayOf(getClick.returnType)) { proxy, method, args ->
+        val original = if (host == null) namedGetClick!!.call(adapter) else host.allAppClickField.get(adapter)
+        if (original == null) return
+        val callback = Proxy.newProxyInstance(callbackInterface.classLoader, arrayOf(callbackInterface)) { proxy, method, args ->
             when (method.name) {
                 "invoke" -> {
                     if (!closed) {
                         val index = args?.getOrNull(0) as? Int
                         val clickType = args?.getOrNull(1) as? Int
-                        val list = getData.call(search) as? List<*>
+                        val list = currentDataList()
                         val data = index?.let { list?.getOrNull(it) }
                         if (data != null && clickType != null && dataClass.isInstance(data)) {
-                            val key = getKey.call(data)
-                            val entry = getEntry.call(data)
-                            val tool = entry != null && getType.call(entry) == 0
+                            val key = readKey(data)
+                            val entry = readEntryBean(data)
+                            val tool = entry != null && readEntryType(entry) == 0
                             onClick(tool) {
                                 // 动画期间目录可能刷新，执行前按原条目标识重新定位，不能复用旧索引。
-                                val current = getData.call(search) as? List<*>
-                                val targetIndex = current?.indexOfFirst { it != null && dataClass.isInstance(it) && getKey.call(it) == key } ?: -1
+                                val current = currentDataList()
+                                val targetIndex = current?.indexOfFirst { it != null && dataClass.isInstance(it) && readKey(it) == key } ?: -1
                                 if (!closed && targetIndex >= 0) invokeClick.call(original, targetIndex, clickType)
                             }
                         }
@@ -173,20 +292,24 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
                 else -> throw UnsupportedOperationException(method.name)
             }
         }
-        setClick.call(adapter, callback)
+        if (host == null) {
+            namedSetClick!!.call(adapter, callback)
+        } else {
+            host.allAppClickField.set(adapter, callback)
+        }
     }
 
     fun onBindHeaderViewHolder(adapter: Any, holder: Any, position: Int) {
         if (closed || adapter !== boundAdapter?.get()) return
         val access = recentAccess ?: return
         try {
-            val list = access.getAdapterData.call(adapter) as? List<*> ?: return
+            val list = access.readAdapterData(adapter) ?: return
             val item = list.getOrNull(position) ?: return
-            if (access.getTitleViewType.call(item) !== access.appHeaderViewType) return
+            if (access.readTitleViewType(item) !== access.appHeaderViewType) return
             val itemView = access.itemViewField.get(holder) as? View ?: return
             val titleView = findFirstTextView(itemView) ?: return
             val defaultText = defaultHeaderTexts.getOrPut(titleView) { titleView.text }
-            val key = access.getTitleKey.call(item) as? String
+            val key = access.readTitleKey(item)
             titleView.text = if (key == RECENT_HEADER_KEY) recentHeaderTitle() else defaultText
         } catch (_: ReflectiveOperationException) {
         } catch (_: RuntimeException) {
@@ -195,8 +318,9 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
 
     private fun installRecentHook() {
         val access = recentAccess ?: return
+        val setCallback = access.setAppDataGetCallback ?: return
         try {
-            val callbackType = access.setAppDataGetCallback.parameterTypes[0]
+            val callbackType = setCallback.parameterTypes[0]
             val callback = Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { proxy, method, args ->
                 when (method.name) {
                     "invoke" -> {
@@ -212,7 +336,7 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
                     else -> null
                 }
             }
-            access.setAppDataGetCallback.call(search, callback)
+            setCallback.call(search, callback)
         } catch (_: ReflectiveOperationException) {
         } catch (_: RuntimeException) {
         }
@@ -233,11 +357,15 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
     private fun fetchRecentEntries(): List<Any>? {
         val access = recentAccess ?: return null
         return try {
-            val helper = access.entryHelperActive.call(null) ?: return null
-            (access.requestRecentAppData.call(helper, true) as? List<*>)
-                ?.filterNotNull()
-                ?.take(MAX_RECENT_ITEMS)
-                ?: emptyList()
+            val raw = if (access.recentAppsMethod != null) {
+                access.recentAppsMethod.call(null)
+            } else if (access.entryHelperActive != null && access.requestRecentAppData != null) {
+                val helper = access.entryHelperActive.call(null) ?: return null
+                access.requestRecentAppData.call(helper, true)
+            } else {
+                null
+            }
+            (raw as? List<*>)?.filterNotNull()?.take(MAX_RECENT_ITEMS) ?: emptyList()
         } catch (_: ReflectiveOperationException) {
             null
         } catch (_: RuntimeException) {
@@ -254,20 +382,20 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
             return
         }
         try {
-            val appList = (access.getAppDataList.call(search) as? List<*>).orEmpty()
+            val appList = access.readSearchAppList()
             val existingByIdentity = LinkedHashMap<Pair<String, Int>, Any>()
             for (item in appList) {
                 if (item == null || !dataClass.isInstance(item)) continue
-                val entry = getEntry.call(item) ?: continue
-                val pkg = access.getBeanPkg.call(entry) as? String ?: continue
-                val userId = access.getBeanUserId.call(entry) as? Int ?: 0
+                val entry = readEntryBean(item) ?: continue
+                val pkg = access.readBeanPkg(entry) ?: continue
+                val userId = access.readBeanUserId(entry) ?: 0
                 existingByIdentity.putIfAbsent(pkg to userId, item)
             }
             val recentItems = mutableListOf<Any>()
             val seenIdentities = HashSet<Pair<String, Int>>()
             for (bean in beans) {
-                val pkg = access.getBeanPkg.call(bean) as? String ?: continue
-                val userId = access.getBeanUserId.call(bean) as? Int ?: 0
+                val pkg = access.readBeanPkg(bean) ?: continue
+                val userId = access.readBeanUserId(bean) ?: 0
                 if (!seenIdentities.add(pkg to userId)) continue
                 val matched = existingByIdentity[pkg to userId]
                 if (matched != null) {
@@ -284,23 +412,21 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
                 return
             }
             val header = access.titleLabelCtor.newInstance(recentHeaderTitle(), RECENT_HEADER_KEY)
-            access.setTitleViewType.call(header, access.appHeaderViewType)
+            access.writeTitleViewType(header, access.appHeaderViewType)
             val section = ArrayList<Any>(1 + recentItems.size).apply {
                 add(header)
                 addAll(recentItems)
             }
-            val inserted =
-                insertBeforeAppHeader(access.getToolNoFoldList.call(search), section, access) or
-                    insertBeforeAppHeader(access.getToolCollapseList.call(search), section, access) or
-                    insertBeforeAppHeader(access.getToolExpandList.call(search), section, access) or
-                    if (getSearchState.call(search) != true) {
-                        insertBeforeAppHeader(getData.call(search), section, access)
-                    } else {
-                        false
-                    }
+            var inserted = false
+            for (candidateList in access.candidateTargetLists()) {
+                if (insertBeforeAppHeader(candidateList, section, access)) inserted = true
+            }
+            if (!isSearchActive() && insertBeforeAppHeader(currentDataList(), section, access)) {
+                inserted = true
+            }
             recentInjected = true
             if (inserted) {
-                val listView = access.getAppListView.call(search)
+                val listView = access.readAppListView()
                 val adapter = listView?.let { it.javaClass.getMethod("getAdapter").invoke(it) }
                 adapter?.let { it.javaClass.getMethod("notifyDataSetChanged").invoke(it) }
             }
@@ -317,9 +443,9 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
     ): Boolean {
         val list = rawList as? MutableList<Any?> ?: return false
         if (list.isEmpty()) return false
-        if (list.any { it != null && access.getTitleKey.call(it) == RECENT_HEADER_KEY }) return false
+        if (list.any { it != null && access.readTitleKey(it) == RECENT_HEADER_KEY }) return false
         val appHeaderIndex = list.indexOfFirst {
-            it != null && access.getTitleViewType.call(it) === access.appHeaderViewType
+            it != null && access.readTitleViewType(it) === access.appHeaderViewType
         }
         if (appHeaderIndex < 0) return false
         list.addAll(appHeaderIndex, section)
@@ -333,7 +459,7 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
             parcelable.writeToParcel(parcel, 0)
             parcel.setDataPosition(0)
             val cloned = access.entryBeanCreator.createFromParcel(parcel) ?: return null
-            access.setBeanType.call(cloned, NORMAL_APP_ENTRY_TYPE)
+            access.writeBeanType(cloned, NORMAL_APP_ENTRY_TYPE)
             cloned
         } catch (_: RuntimeException) {
             null
@@ -360,39 +486,87 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
     private fun resolveRecentSectionAccess(): RecentSectionAccess? =
         try {
             val loader = allClass.classLoader!!
-            val titleClass = loader.loadClass(TITLE_DATA_CLASS)
             val viewTypeClass = loader.loadClass(VIEW_TYPE_CLASS)
             val appHeaderViewType = viewTypeClass.getField("ALL_APP_TABLE_APP").get(null)!!
-            val beanClass = getEntry.returnType
             val creator = beanClass.getField("CREATOR").get(null) as Parcelable.Creator<*>
-            val entryHelperClass = loader.loadClass(ENTRY_HELPER_CLASS)
             val holderClass = adapterClass.declaredMethods.first {
                 it.name == "onBindViewHolder" && it.parameterCount == 2
             }.parameterTypes[0]
-            RecentSectionAccess(
-                setAppDataGetCallback = searchClass.methods.first {
-                    it.name == "setAppDataGetCallback" && it.parameterCount == 1
-                },
-                getAppDataList = searchClass.getMethod("getAppDataList"),
-                getToolNoFoldList = searchClass.getMethod("getToolNoFoldList"),
-                getToolCollapseList = searchClass.getMethod("getToolCollapseList"),
-                getToolExpandList = searchClass.getMethod("getToolExpandList"),
-                getAppListView = searchClass.getMethod("getAppListView"),
-                getAdapterData = adapterClass.getMethod("getMData"),
-                titleLabelCtor = titleClass.getConstructor(CharSequence::class.java, String::class.java),
-                appLabelCtor = dataClass.getConstructor(beanClass),
-                setTitleViewType = titleClass.getMethod("setViewType", viewTypeClass),
-                getTitleViewType = titleClass.getMethod("getViewType"),
-                getTitleKey = titleClass.getMethod("getKey"),
-                appHeaderViewType = appHeaderViewType,
-                entryHelperActive = entryHelperClass.getMethod("getActiveInstance"),
-                requestRecentAppData = entryHelperClass.getMethod("requestRecentAppData", Boolean::class.javaPrimitiveType),
-                getBeanPkg = beanClass.getMethod("getPkg"),
-                getBeanUserId = beanClass.getMethod("getMutiUserId"),
-                setBeanType = beanClass.getMethod("setType", Int::class.javaPrimitiveType),
-                entryBeanCreator = creator,
-                itemViewField = holderClass.getField("itemView"),
-            )
+            if (host == null) {
+                val entryHelperClass = loader.loadClass(ENTRY_HELPER_CLASS)
+                RecentSectionAccess(
+                    setAppDataGetCallback = searchClass.methods.first {
+                        it.name == "setAppDataGetCallback" && it.parameterCount == 1
+                    },
+                    getAppDataList = searchClass.getMethod("getAppDataList"),
+                    targetListGetters = listOf(
+                        searchClass.getMethod("getToolNoFoldList"),
+                        searchClass.getMethod("getToolCollapseList"),
+                        searchClass.getMethod("getToolExpandList"),
+                    ),
+                    lazyListFields = emptyList(),
+                    getAppListView = searchClass.getMethod("getAppListView"),
+                    appListViewField = null,
+                    getAdapterData = adapterClass.getMethod("getMData"),
+                    adapterDataField = null,
+                    titleLabelCtor = titleClass.getConstructor(CharSequence::class.java, String::class.java),
+                    appLabelCtor = dataClass.getConstructor(beanClass),
+                    setTitleViewType = titleClass.getMethod("setViewType", viewTypeClass),
+                    getTitleViewType = titleClass.getMethod("getViewType"),
+                    titleViewTypeField = null,
+                    getTitleKey = titleClass.getMethod("getKey"),
+                    appHeaderViewType = appHeaderViewType,
+                    entryHelperActive = entryHelperClass.getMethod("getActiveInstance"),
+                    requestRecentAppData = entryHelperClass.getMethod("requestRecentAppData", Boolean::class.javaPrimitiveType),
+                    recentAppsMethod = null,
+                    getBeanPkg = beanClass.getMethod("getPkg"),
+                    getBeanUserId = beanClass.getMethod("getMutiUserId"),
+                    setBeanType = beanClass.getMethod("setType", Int::class.javaPrimitiveType),
+                    entryBeanCreator = creator,
+                    itemViewField = holderClass.getField("itemView"),
+                )
+            } else {
+                val recentMethod = host.recentAppsMethod ?: return null
+                val lazyType = host.searchRouterLazy.type
+                val lazyFields = searchClass.declaredFields.filter {
+                    !Modifier.isStatic(it.modifiers) && it.type == lazyType && it != host.searchRouterLazy
+                }.onEach { it.isAccessible = true }
+                val recyclerField = searchClass.declaredFields.single {
+                    !Modifier.isStatic(it.modifiers) && ViewGroup::class.java.isAssignableFrom(it.type) &&
+                        it.type.name.endsWith("RecyclerView")
+                }.apply { isAccessible = true }
+                val adapterField = adapterClass.declaredFields.single {
+                    !Modifier.isStatic(it.modifiers) && List::class.java.isAssignableFrom(it.type)
+                }.apply { isAccessible = true }
+                val viewTypeField = titleClass.declaredFields.single {
+                    !Modifier.isStatic(it.modifiers) && it.type == viewTypeClass
+                }.apply { isAccessible = true }
+                RecentSectionAccess(
+                    setAppDataGetCallback = null,
+                    getAppDataList = null,
+                    targetListGetters = emptyList(),
+                    lazyListFields = lazyFields,
+                    getAppListView = null,
+                    appListViewField = recyclerField,
+                    getAdapterData = null,
+                    adapterDataField = adapterField,
+                    titleLabelCtor = titleClass.getConstructor(CharSequence::class.java, String::class.java),
+                    appLabelCtor = dataClass.getConstructor(beanClass),
+                    setTitleViewType = null,
+                    getTitleViewType = null,
+                    titleViewTypeField = viewTypeField,
+                    getTitleKey = null,
+                    appHeaderViewType = appHeaderViewType,
+                    entryHelperActive = null,
+                    requestRecentAppData = null,
+                    recentAppsMethod = recentMethod,
+                    getBeanPkg = null,
+                    getBeanUserId = null,
+                    setBeanType = null,
+                    entryBeanCreator = creator,
+                    itemViewField = holderClass.getField("itemView"),
+                )
+            }
         } catch (_: ReflectiveOperationException) {
             null
         } catch (_: RuntimeException) {
@@ -401,37 +575,79 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
             null
         }
 
-    private class RecentSectionAccess(
-        val setAppDataGetCallback: Method,
-        val getAppDataList: Method,
-        val getToolNoFoldList: Method,
-        val getToolCollapseList: Method,
-        val getToolExpandList: Method,
-        val getAppListView: Method,
-        val getAdapterData: Method,
+    private inner class RecentSectionAccess(
+        val setAppDataGetCallback: Method?,
+        val getAppDataList: Method?,
+        val targetListGetters: List<Method>,
+        val lazyListFields: List<Field>,
+        val getAppListView: Method?,
+        val appListViewField: Field?,
+        val getAdapterData: Method?,
+        val adapterDataField: Field?,
         val titleLabelCtor: java.lang.reflect.Constructor<*>,
         val appLabelCtor: java.lang.reflect.Constructor<*>,
-        val setTitleViewType: Method,
-        val getTitleViewType: Method,
-        val getTitleKey: Method,
+        val setTitleViewType: Method?,
+        val getTitleViewType: Method?,
+        val titleViewTypeField: Field?,
+        val getTitleKey: Method?,
         val appHeaderViewType: Any,
-        val entryHelperActive: Method,
-        val requestRecentAppData: Method,
-        val getBeanPkg: Method,
-        val getBeanUserId: Method,
-        val setBeanType: Method,
+        val entryHelperActive: Method?,
+        val requestRecentAppData: Method?,
+        val recentAppsMethod: Method?,
+        val getBeanPkg: Method?,
+        val getBeanUserId: Method?,
+        val setBeanType: Method?,
         val entryBeanCreator: Parcelable.Creator<*>,
-        val itemViewField: java.lang.reflect.Field,
-    )
+        val itemViewField: Field,
+    ) {
+        fun readAdapterData(adapter: Any): List<*>? =
+            (if (getAdapterData != null) getAdapterData.call(adapter) else adapterDataField!!.get(adapter)) as? List<*>
+
+        fun readTitleViewType(item: Any): Any? =
+            if (getTitleViewType != null) getTitleViewType.call(item) else titleViewTypeField!!.get(item)
+
+        fun writeTitleViewType(item: Any, value: Any) {
+            if (setTitleViewType != null) setTitleViewType.call(item, value) else titleViewTypeField!!.set(item, value)
+        }
+
+        fun readTitleKey(item: Any): String? =
+            (if (getTitleKey != null) getTitleKey.call(item) else titleKeyField!!.get(item)) as? String
+
+        fun readBeanPkg(bean: Any): String? =
+            (if (getBeanPkg != null) getBeanPkg.call(bean) else host!!.entryPkgField.get(bean)) as? String
+
+        fun readBeanUserId(bean: Any): Int? =
+            (if (getBeanUserId != null) getBeanUserId.call(bean) else host!!.entryUserIdField.getInt(bean)) as? Int
+
+        fun writeBeanType(bean: Any, value: Int) {
+            if (setBeanType != null) setBeanType.call(bean, value) else host!!.entryTypeField.setInt(bean, value)
+        }
+
+        fun readAppListView(): Any? =
+            if (getAppListView != null) getAppListView.call(search) else appListViewField!!.get(search)
+
+        fun readSearchAppList(): List<*> =
+            (if (getAppDataList != null) getAppDataList.call(search) else currentDataList()) as? List<*> ?: emptyList<Any?>()
+
+        fun candidateTargetLists(): List<Any?> =
+            if (targetListGetters.isNotEmpty()) {
+                targetListGetters.map { it.call(search) }
+            } else {
+                lazyListFields.mapNotNull { field ->
+                    val lazyObj = field.get(search) ?: return@mapNotNull null
+                    routerLazyValueMethod?.call(lazyObj) as? MutableList<*>
+                }
+            }
+    }
 
     fun leaveSearch(): Boolean {
-        if (getSearchState.call(search) != true) return false
-        cancelSearch.call(view, true)
+        if (!isSearchActive()) return false
+        if (host == null) namedCancelSearch!!.call(view, true) else host.allAppCancelSearch.call(null, view)
         return true
     }
 
     fun createCard(): FrameLayout {
-        val original = getMain.call(handler)?.let { getUser.call(it) }
+        val original = currentMain()?.let { getUser.call(it) }
             ?: throw IllegalStateException("SIDEBAR_STYLE_NOT_READY")
         val surface = construct(cardClass) as FrameLayout
         cardClass.getMethod("setRadius", Float::class.javaPrimitiveType).call(surface, getRadius.call(original))
@@ -487,10 +703,13 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
         dimension("all_app_panel_margin_max"), gap.call(null) as Int,
     )
 
+    private fun invokePredicate(method: Method, vararg args: Any?): Any? =
+        method.call(if (Modifier.isStatic(method.modifiers)) null else resource, *args)
+
     fun mode(): AllAppsPanelGeometry.Mode = when {
-        isTabletop.call(resource, false) == true -> AllAppsPanelGeometry.Mode.Tabletop
-        isLandscape.call(resource) == true -> AllAppsPanelGeometry.Mode.Landscape
-        isPortrait.call(resource) == true -> AllAppsPanelGeometry.Mode.Portrait
+        invokePredicate(isTabletop, false) == true -> AllAppsPanelGeometry.Mode.Tabletop
+        invokePredicate(isLandscape) == true -> AllAppsPanelGeometry.Mode.Landscape
+        invokePredicate(isPortrait) == true -> AllAppsPanelGeometry.Mode.Portrait
         else -> AllAppsPanelGeometry.Mode.LargePortrait
     }
 
@@ -507,7 +726,7 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
             }
         } finally {
             try {
-                if (loading) stop.call(search)
+                if (loading) invokeStopLoadData()
             } finally {
                 loading = false
                 blurView?.background = null
@@ -543,7 +762,7 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
 
     @Suppress("DiscouragedApi")
     private fun themedContext(loader: ClassLoader): Context {
-        val native = (getMain.call(handler) as? View)?.context
+        val native = (currentMain() as? View)?.context
             ?: loader.loadClass("com.coloros.common.App").getField("sContext").get(null) as? Context
             ?: throw IllegalStateException("ALL_APPS_THEME_CONTEXT_UNAVAILABLE")
         for (name in listOf("couiColorPrimaryTextOnPopup", "couiColorPrimaryNeutral", "couiColorSurfaceWithCard")) {
@@ -561,6 +780,7 @@ internal class ColorOsAllAppsContent(loader: ClassLoader, target: ColorOsSidebar
         const val ADAPTER_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.allpanel.AllAppRecyclerAdapter"
         const val ROUTER_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.data.viewdatahandlers.AllAppDataHandlerImpl"
         const val DATA_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.data.AppLabelData"
+        const val BEAN_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.models.beans.EntryBean"
         const val TITLE_DATA_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.data.TitleLabelData"
         const val VIEW_TYPE_CLASS = "com.oplus.smartsidebar.panelview.data.ViewType"
         const val ENTRY_HELPER_CLASS = "com.oplus.smartsidebar.panelview.edgepanel.data.entrybeans.EntryBeanHelper"

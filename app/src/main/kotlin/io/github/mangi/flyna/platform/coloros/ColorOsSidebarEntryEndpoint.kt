@@ -29,6 +29,8 @@ internal class ColorOsSidebarEntryEndpoint(
     val service: Service,
     private val loader: ClassLoader,
     private val configuration: ProcessConfiguration,
+    private val visualTarget: () -> ColorOsSidebarVisualTarget?,
+    private val visualTargetPending: () -> Boolean,
     private val log: (Int, String, Throwable?) -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -146,15 +148,25 @@ internal class ColorOsSidebarEntryEndpoint(
             reply.binder.linkToDeath(request.death, 0)
             request.linked = true
             handler.postAtTime(request.timeout, deadline)
-            execute(request) {
-                val entries = ColorOsSidebarEntries(service, loader)
-                handler.post { prepare(request, entries) }
-            }
+            awaitTargetAndPrepare(request)
         } catch (exception: Exception) {
             report(exception)
             current?.let(::finish)
         }
         return true
+    }
+
+    private fun awaitTargetAndPrepare(request: Request) {
+        if (current !== request || !request.active.get()) return
+        val resolved = visualTarget()
+        if (resolved == null && visualTargetPending() && SystemClock.uptimeMillis() < request.deadline) {
+            handler.postDelayed({ awaitTargetAndPrepare(request) }, 32L)
+            return
+        }
+        execute(request) {
+            val entries = ColorOsSidebarEntries(service, loader, resolved)
+            handler.post { prepare(request, entries) }
+        }
     }
 
     private fun prepare(request: Request, entries: ColorOsSidebarEntries) {
