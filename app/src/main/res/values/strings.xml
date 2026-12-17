@@ -88,10 +88,10 @@
 
     <!-- 快捷项页 -->
     <string name="added_apps_title">已固定 · %1$d/%2$d</string>
-    <string name="added_apps_empty_hint">未固定时默认显示最近使用</string>
+    <string name="added_apps_empty_hint">未固定时仅显示“更多”</string>
     <string name="pinned_clear_action">清空</string>
     <string name="pinned_clear_dialog_title">清空已固定快捷项</string>
-    <string name="pinned_clear_dialog_summary">清空后扇形菜单将默认展示最近使用的应用。</string>
+    <string name="pinned_clear_dialog_summary">清空后扇形菜单将仅保留“更多”入口。</string>
     <string name="pinned_tab_apps">应用</string>
     <string name="pinned_tab_shortcuts">工具与快捷</string>
     <string name="pinned_shortcuts_empty">暂无可用工具与快捷入口</string>
